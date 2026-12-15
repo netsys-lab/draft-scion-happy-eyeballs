@@ -5,13 +5,13 @@
 Network Working Group                                            T. John
 Internet-Draft                                            OVGU Magdeburg
 Intended status: Experimental                              J. van Bommel
-Expires: 21 May 2027                                          T. Zäschke
+Expires: 18 June 2027                                         T. Zäschke
                                                               ETH Zurich
                                                                L. Schulz
                                                           OVGU Magdeburg
                                                            N. Rustignoli
                                                        SCION Association
-                                                        17 November 2026
+                                                        15 December 2026
 
 
                    SCION in Happy Eyeballs Version 3
@@ -19,20 +19,18 @@ Expires: 21 May 2027                                          T. Zäschke
 
 Abstract
 
-   SCION (Scalability, Control, and Isolation On Next-generation
-   networks) is a path-aware inter-domain network architecture in which
-   an endpoint chooses the path of its packets.  A service can publish
-   SCION addresses next to its IPv4 and IPv6 addresses in DNS Service
-   Binding (SVCB) and HTTPS records.  This document specifies how a
-   Happy Eyeballs Version 3 client uses these addresses.  SCION
-   addresses form a third address family, so that the client connects
-   over SCION where SCION works and over IP where it does not.  Because
-   one path can fail while others work, the client attempts a SCION
-   address on up to three paths that differ from each other (two by
-   default).  It starts these attempts a short delay apart (50
-   milliseconds by default), each as a separate connection, and uses the
-   first attempt that succeeds.  This document is Experimental.  It
-   states what is to be measured to confirm or change these defaults.
+   Happy Eyeballs Version 3 (HEv3) lets a client try several endpoints
+   to establish a connection.  With SCION (Scalability, Control, and
+   Isolation On Next-generation networks), a path-aware network
+   architecture, a client can also try several paths to the same
+   endpoint.  This document specifies an experiment in which an HEv3
+   client treats SCION addresses, published in DNS Service Binding
+   (SVCB) and HTTPS records, as a third address family alongside IPv6
+   and IPv4.  The client can try up to 10 paths per SCION endpoint, each
+   as an independent connection attempt started a short delay after the
+   previous one.  The experiment evaluates how often a further path
+   restores connectivity, how much extra handshake traffic it generates,
+   and how preferring SCION affects the time to connect over IP.
 
 About This Document
 
@@ -59,7 +57,7 @@ Status of This Memo
    time.  It is inappropriate to use Internet-Drafts as reference
    material or to cite them other than as "work in progress."
 
-   This Internet-Draft will expire on 21 May 2027.
+   This Internet-Draft will expire on 18 June 2027.
 
 Copyright Notice
 
@@ -85,13 +83,15 @@ Table of Contents
    6.  Connection Attempts
      6.1.  Candidate Paths
      6.2.  Attempts over Paths
+       6.2.1.  Scheduling the Next Path
+       6.2.2.  Computing the Path Attempt Delay
+       6.2.3.  Coordinating Path and Endpoint Timers
      6.3.  Transport Requirements
      6.4.  SCMP Error Messages
      6.5.  Applications That Require SCION
      6.6.  After Establishment
    7.  Summary of Configurable Values
    8.  Experiment Goals
-     8.1.  Results So Far
    9.  Security Considerations
      9.1.  Attempts over Several Paths
      9.2.  Path Selection
@@ -103,6 +103,10 @@ Table of Contents
      12.1.  Normative References
      12.2.  Informative References
    Appendix A.  Design Rationale
+     A.1.  Separate Connections
+     A.2.  Path Overlap
+     A.3.  Path Attempt Delay
+     A.4.  Waiting for Path Lookups
    Appendix B.  Implementation Status
    Authors' Addresses
 
@@ -121,26 +125,23 @@ Table of Contents
 
    HEv3 uses the choice of addresses that a service offers.  SCION adds
    a second choice, the choice of paths.  A client usually knows several
-   paths to one SCION address, and these paths cross different ASes and
-   links.  One path can work when another does not.  A client that
-   attempts a SCION address on a single path falls back to IP when that
-   path does not work, and the application then loses the choice of path
-   although other paths to the same address work.
+   paths to one SCION address, and these paths can cross different ASes
+   and links.  A client that attempts a SCION address on a single path
+   falls back to IP when that path fails, even if other paths to that
+   address work.
 
    This document lets an HEv3 client use both choices.  A SCION address
    is one more endpoint in the HEv3 list of endpoints.  When its turn
-   comes, the client attempts it on a small number of paths that differ
-   from each other, one after another and a short delay apart, each as a
-   separate connection (Section 6).  When the first path works and the
-   handshake on it completes within that delay, the client makes only
-   one handshake.  The attempts on further paths do not delay attempts
-   to other endpoints.
+   comes, the client attempts it on a few paths that differ from each
+   other, a short delay apart, each as a separate connection
+   (Section 6).  The attempts on further paths do not restart the timer
+   that HEv3 sets for the next endpoint.
 
    This document covers connection establishment only (Section 6.6).
    The rules of [I-D.ietf-happy-happyeyeballs-v3] apply unless this
-   document says otherwise.  This document does not update HEv3: a
-   client without SCION connectivity ignores the "scion" key, and
-   nothing changes for it.
+   document says otherwise.  This document does not update HEv3.
+   Nothing changes for a client without SCION connectivity
+   (Section 3.2).
 
 2.  Conventions and Definitions
 
@@ -150,141 +151,118 @@ Table of Contents
    BCP 14 [RFC2119] [RFC8174] when, and only when, they appear in all
    capitals, as shown here.
 
-   This document uses the terms of [I-D.ietf-happy-happyeyeballs-v3] and
-   the term "SCION address" of [I-D.john-scion-svcb].  In this document,
-   "AS" means a SCION AS, and "path" means a SCION path, as in
-   [I-D.dekater-scion-controlplane].  This document also uses the
-   following terms:
+   This document uses HEv3 terminology and the definition of a SCION
+   address in [I-D.john-scion-svcb].  Other SCION terms are those of
+   [I-D.dekater-scion-controlplane] and [I-D.dekater-scion-dataplane].
+   "AS" and "path" refer to a SCION AS and a SCION path, respectively.
 
-   ISD-AS:  The pair of the Isolation Domain (ISD) number and the AS
-      number that together identify an AS.
+   ISD-AS:  The Isolation Domain (ISD) number and SCION AS number that
+      identify a SCION AS.
 
-   SCION connectivity:  A client has SCION connectivity if it can look
-      up paths (Section 4 of [I-D.dekater-scion-controlplane]) and send
-      and receive SCION packets on a chosen path.
+   SCION connectivity:  The ability to look up paths and to send and
+      receive SCION packets over a chosen path.
 
-   SCION endpoint:  An endpoint whose address is a SCION address.
+   SCION endpoint:  An HEv3 endpoint with a SCION address.
 
-   Eligible path:  A path to the AS of a SCION endpoint on which the
-      client can attempt that endpoint (Section 3.3).
+   Eligible path:  A path that meets the expiry and MTU requirements in
+      Section 3.3.
 
-   Candidate paths:  The eligible paths that the client selects when it
-      attempts a SCION endpoint (Section 6.1).  The client makes at most
-      one connection attempt on each.
+   Candidate path:  An eligible path selected for at most one path
+      attempt to an endpoint (Section 6.1).
 
-   Path Attempt Count:  The largest number of candidate paths that the
-      client selects for one SCION endpoint.
+   Path attempt:  A connection attempt to a SCION endpoint on one
+      candidate path (Section 6.2).
 
-   Path Attempt Delay:  The time between the starts of two attempts on
-      candidate paths of one SCION endpoint.
+   Path Attempt Count:  The maximum number of candidate paths per SCION
+      endpoint.
 
-   Hop:  The traversal of one AS by a path.  A path is a sequence of
-      hops.  Each hop has the ISD-AS of its AS and the Interface IDs
-      (Section 1.1 of [I-D.dekater-scion-dataplane]) through which the
-      path enters and leaves that AS.  An AS in which two path segments
-      join is one hop (Section 2.4.2 of [I-D.dekater-scion-dataplane]).
-
-   Inter-AS link:  A link between two ASes (Section 1.3 of
-      [I-D.dekater-scion-controlplane]), including a peering link.  It
-      is identified by the ISD-AS and the Interface ID at each of its
-      two ends.  A path traverses one inter-AS link between each hop and
-      the next.
-
-   Pair of adjacent ASes:  The ASes of two consecutive hops of a path.
-      More than one inter-AS link can connect the same pair of adjacent
-      ASes.
-
-   Transit AS:  An AS of a hop that is neither the first nor the last
-      hop of a path.  All paths to one SCION endpoint have the same
-      first and last AS.
-
-   AS hops:  The number of inter-AS links that a path traverses.
-
-   Expiry of a path:  The earliest expiration time of the Hop Fields of
-      the path (Section 2.2.2.5 of [I-D.dekater-scion-controlplane]).  A
-      path has expired when this time has passed.
+   Path Attempt Delay:  The interval after which the next path attempt
+      to the same endpoint is due (Section 6.2.2).  The HEv3 Connection
+      Attempt Delay governs attempts to different endpoints.
 
 3.  Hostname Resolution and Path Lookup
 
 3.1.  Sending DNS Queries
 
-   A client with SCION connectivity SHOULD send an SVCB or HTTPS query
-   (Section 4.1 of [I-D.ietf-happy-happyeyeballs-v3]) for any
-   application protocol that has an SVCB mapping, even if the client has
-   no IPv4 or IPv6 connectivity, because SCION addresses are published
-   only in these records.  This document adds no other DNS queries.
+   When its application protocol has an SVCB mapping, a client with
+   SCION connectivity SHOULD send the SVCB or HTTPS query of Section 4.1
+   of [I-D.ietf-happy-happyeyeballs-v3], even if it has no IPv4 or IPv6
+   connectivity, because SCION addresses are published only in these
+   records.  This document adds no other DNS queries.
 
 3.2.  SCION Endpoints
 
    Each distinct usable SCION address (Section 3.3.1 of
-   [I-D.john-scion-svcb]) of a ServiceMode record yields one SCION
-   endpoint with the record's SvcPriority and port.  Its application
-   protocols are those of the record's SVCB ALPN set (Section 7.1 of
-   [RFC9460]) whose transport the client can use over SCION (Section 3.3
-   of [I-D.john-scion-svcb]).  If there are none, the address yields no
-   endpoint.
+   [I-D.john-scion-svcb]) of a compatible ServiceMode record yields one
+   SCION endpoint with the record's SvcPriority, port, and other
+   applicable parameters.  Its application protocols are those of the
+   record's SVCB ALPN set (Section 7.1 of [RFC9460]) whose transport the
+   client can use over SCION (Section 3.3 of [I-D.john-scion-svcb]).  If
+   there are none, the address yields no endpoint.
+
+   A client without SCION connectivity ignores an optional "scion" key.
+   Section 3.3.2 of [I-D.john-scion-svcb] defines when a record that
+   lists "scion" in "mandatory" is compatible.  A later path lookup
+   failure does not change this.
 
 3.3.  Path Lookup
 
-   An IP address, whether from an address record or from a hint, can be
-   attempted as soon as the client receives it.  A SCION address can be
-   attempted only when the client has a path to its AS.  When the client
-   creates a SCION endpoint, it therefore starts a path lookup for the
-   endpoint's ISD-AS.  SCION endpoints with the same ISD-AS share one
-   lookup.  A lookup can be answered from a cache, for example that of a
-   path service on the client's host (a local path service).  The limit
-   on the number of destination ASes for which a client looks up paths
-   (Section 5.4 of [I-D.john-scion-svcb]) applies.
+   When the client creates a SCION endpoint in another AS, it starts a
+   path lookup for that ISD-AS (Section 4 of
+   [I-D.dekater-scion-controlplane]).  SCION endpoints with the same
+   ISD-AS share one lookup.  A lookup can be answered from a cache, such
+   as that of a path service on the client's host (a local path
+   service), before it reaches the Control Service of the client's AS.
+   The limit on path lookups in Section 5.3 of [I-D.john-scion-svcb]
+   applies.
 
    A path is eligible if it has not expired and its maximum transmission
-   unit (MTU, Section 3.4 of [I-D.dekater-scion-controlplane]) is at
-   least the size, without underlay encapsulation, of the largest SCION
-   packet that the client sends on it before the handshake completes.
+   unit (MTU, Section 3.4 of [I-D.dekater-scion-controlplane]) fits the
+   largest SCION packet that the client sends on it before the handshake
+   completes, including SCION and transport headers but not underlay
+   encapsulation.  A path expires at the earliest expiration time of its
+   Hop Fields (Section 2.2.2.5 of [I-D.dekater-scion-controlplane]).
    For QUIC, the largest of these packets carries a UDP payload of at
    least 1200 octets (Section 14.1 of [RFC9000]).
 
-   A SCION endpoint enters the list of endpoints when its path lookup
-   has returned at least one eligible path.  If connection attempts have
-   already started, the endpoint is added as Section 7 of
+   A SCION endpoint is ready, and enters the list of endpoints, when its
+   path lookup has returned at least one eligible path.  If connection
+   attempts have already started, the endpoint is added as Section 7 of
    [I-D.ietf-happy-happyeyeballs-v3] describes.  A SCION endpoint in the
-   client's own AS needs no lookup and enters the list at once.  Its
-   only path is the empty path (Section 2.4.1 of
-   [I-D.dekater-scion-dataplane]).  This path has no expiry, and its MTU
-   is that of the client's AS.
+   client's own AS needs no lookup and is ready at once.  Its only path
+   is the empty path (Section 2.4.1 of [I-D.dekater-scion-dataplane]).
+   This path has no Hop Fields and so no expiry, and its MTU is that of
+   the client's AS.
 
-   By default, a client gives up on a path lookup that has not completed
-   within 2 seconds.  This limit bounds how long a client with no other
-   endpoint waits.  If the lookup fails or returns no eligible path, the
-   client discards the SCION endpoint.
+   By default, a client discards the SCION endpoint if its path lookup
+   fails, returns no eligible path, or has not completed within 2
+   seconds.  The client SHOULD still let the lookup complete, so that
+   later connections can use its result.
 
 4.  Sorting Endpoints
 
-   A SCION endpoint is grouped by its application protocols
-   (Section 3.2) and security requirements (Section 5.1 of
-   [I-D.ietf-happy-happyeyeballs-v3]) and by the service priority of its
-   record (Section 5.2 of [I-D.ietf-happy-happyeyeballs-v3]), as an IP
-   endpoint is.
+   The client groups SCION endpoints as it groups IP endpoints (Sections
+   5.1 and 5.2 of [I-D.ietf-happy-happyeyeballs-v3]).
 
    Within a group, the SCION endpoints form a third address family.
    Destination Address Selection [RFC6724] (Section 5.3 of
    [I-D.ietf-happy-happyeyeballs-v3]) orders the IP endpoints only.  A
-   client orders the SCION endpoints among themselves at random, as
-   Section 3.3 of [I-D.john-scion-svcb] recommends, unless local policy
-   sets another order.
+   client orders the SCION endpoints among themselves at random, unless
+   local policy sets another order.
 
    By default, SCION is the first address family.  The second is the
    family of the first IP endpoint after Destination Address Selection,
    and the third is the other IP family.  SCION is first because only
-   SCION attempts give the application a choice of path, and because a
-   host has SCION connectivity only where the host or its network was
-   set up for SCION.  Section 8.1 reports what this order costs.  Local
-   policy or the application can put SCION last instead.
+   SCION attempts offer a choice of path, and because a host has SCION
+   connectivity only where the host or its network was set up for SCION.
+   Local policy or the application can put SCION last instead.
 
    The client then interleaves the families (Section 5.3 of
    [I-D.ietf-happy-happyeyeballs-v3]).  The list starts with as many
    endpoints of the first family as the Preferred Address Family Count.
    After these, it takes one endpoint of each family in turn, beginning
-   with the second family.
+   with the second family and skipping families that have no endpoints
+   left.
 
    For example, take SCION endpoints S1 and S2, IPv6 endpoints x1 and
    x2, and IPv4 endpoints y1 and y2, all in one group, with x1 first
@@ -299,24 +277,27 @@ Table of Contents
    for starting connection attempts as follows:
 
    *  SCION is the preferred address family while the client has a SCION
-      endpoint that it has not discarded (Section 3.3).
+      endpoint that is ready or waiting for its path lookup.
 
-   *  A SCION endpoint in the list of endpoints counts as a positive
-      answer for the SCION family.  The client then starts connection
-      attempts without waiting for other answers.
+   *  A ready SCION endpoint counts as a positive answer for the SCION
+      family.  The client then starts connection attempts without
+      waiting for other answers.
 
    *  A path lookup in progress is an answer that has not been received.
       Once the client has a positive answer for an IP address family, it
-      waits for the lookup no longer than the Resolution Delay, counted
-      from the first such answer, and then starts with the IP endpoints.
-      A lookup that starts later does not extend this time.  A SCION
-      endpoint whose lookup completes later is added to the list
-      (Section 3.3).  A client that wants to wait longer for path
-      lookups can configure a longer Resolution Delay (Section 10 of
-      [I-D.ietf-happy-happyeyeballs-v3]), which also lengthens the wait
-      for DNS answers.
+      waits for path lookups no longer than the Resolution Delay,
+      counted from the first such answer.  A lookup that starts later
+      does not extend this time.  The client then starts connection
+      attempts with the IP endpoints.
 
-   A client that orders SCION last does not wait for path lookups.
+   *  If the client discards all its SCION endpoints before the
+      Resolution Delay expires, it stops waiting for path lookups and
+      applies the conditions of HEv3 unchanged.
+
+   A client that orders SCION last does not wait for path lookups, and
+   SCION is never its preferred address family.  A ready SCION endpoint
+   counts as a positive answer in the conditions of Section 4.2 of
+   [I-D.ietf-happy-happyeyeballs-v3].
 
 6.  Connection Attempts
 
@@ -327,217 +308,234 @@ Table of Contents
 6.1.  Candidate Paths
 
    When the client attempts a SCION endpoint, it selects the candidate
-   paths, in an order set by local policy, from the paths to the
-   endpoint's AS that are eligible at that time.  It selects no more
-   than the Path Attempt Count.  The default Path Attempt Count is 2.  A
-   client MUST NOT use a Path Attempt Count above 3 (Section 9.3).  If
-   no path is eligible, the client skips the endpoint and attempts the
-   next one at once.
+   paths from the paths to the endpoint's AS that are eligible at that
+   time.  It selects at most as many paths as the Path Attempt Count.  A
+   client MAY use a Path Attempt Count of up to 10.  It SHOULD NOT use a
+   higher one (Section 9.3).  If no path is eligible, the client skips
+   the endpoint and attempts the next one at once.
 
-   Without a more specific policy, a client SHOULD first select a path
-   with the fewest AS hops, at random among equals.  For each further
-   candidate path, up to the Path Attempt Count, it SHOULD select the
-   eligible path that has the least overlap with the paths already
-   selected (Appendix A).  Overlap is compared by the number of shared
-   transit ASes, then of shared pairs of adjacent ASes, then of shared
-   inter-AS links.  A transit AS, a pair, or a link counts once, however
-   many selected paths have it.  Among paths of equal overlap, the
-   client selects one with the fewest AS hops, at random among equals.
-   Paths that traverse the same inter-AS links count as one path, and
-   the client uses the one with the latest expiry.
+   The default selection below measures path length in inter-AS links,
+   including peering links.  A link is identified by the ISD-AS and the
+   Interface ID at each of its ends.  Two ASes joined by a link on the
+   path form a pair of adjacent ASes.  The transit ASes of a path are
+   its ASes other than the first and the last.  An AS where two path
+   segments join counts once (Section 2.4.2 of
+   [I-D.dekater-scion-dataplane]).
 
-   Router clocks need to agree with those of core ASes only to within
-   minutes (Section 4.2.2.3 of [I-D.dekater-scion-dataplane] and
-   Section 7.3 of [I-D.dekater-scion-controlplane]), so a router can
-   treat a path as expired before the client does.  A client therefore
-   SHOULD NOT select a path that expires within 5 minutes unless no
-   other path is left.
+   Before selecting, a client SHOULD set aside eligible paths that
+   expire within 5 minutes.  SCION needs only coarse time
+   synchronization, with clock offsets of minutes (Section 4.2.2.3 of
+   [I-D.dekater-scion-dataplane] and Section 7.3 of
+   [I-D.dekater-scion-controlplane]), so a router can treat such a path
+   as expired before the client does.  A client MAY also set aside paths
+   on which an attempt failed recently.  The client selects a path that
+   it has set aside only after all other eligible paths.  In the default
+   selection below, step 1 applies to all eligible paths.
+
+   Without a more specific policy, a client SHOULD select candidate
+   paths as follows (Appendix A):
+
+   1.  Paths that traverse the same inter-AS links count as one path.
+       The client keeps the one with the latest expiry.
+
+   2.  The first candidate path is a shortest path.  If there are
+       several, the client chooses one at random.
+
+   3.  Each further candidate path is the one with the fewest transit
+       ASes shared with the paths already selected.  Ties are broken by
+       the fewest shared pairs of adjacent ASes, then the fewest shared
+       inter-AS links, then the shortest path length, and then at
+       random.  A transit AS, a pair, or a link counts once, however
+       many selected paths have it.
 
    The candidate paths of a SCION endpoint do not change once the client
    has started to attempt it.  A client MUST NOT send on an expired
-   path: it does not start an attempt on a candidate path that has
-   expired, and an attempt in progress fails when its path expires.
+   path.  If a candidate path has expired when its path attempt is due,
+   the client skips it, and the next path attempt is due at once.  A
+   path attempt in progress fails when its path expires.
 
 6.2.  Attempts over Paths
 
-   Each connection attempt to a SCION endpoint uses one candidate path:
-   the client sends every packet of the attempt on that path.  In all
-   other respects it is a connection attempt as in Section 6 of
-   [I-D.ietf-happy-happyeyeballs-v3].
+   Each path attempt uses one candidate path and a separate connection.
+   The client MUST send every packet of a path attempt on its path, even
+   when replies arrive on another path (Section 6.3).  In all other
+   respects a path attempt is a connection attempt as in Section 6 of
+   [I-D.ietf-happy-happyeyeballs-v3].  In particular, the prohibitions
+   of that section on reusing TLS key shares, QUIC Initial packets, and
+   QUIC connection IDs apply across paths.
 
-   The client starts an attempt on the first candidate path.  Each time
-   the Path Attempt Delay passes and no attempt has succeeded, it starts
-   an attempt to the same endpoint on the next candidate path, until it
-   has started an attempt on each candidate path.  Each attempt is a
-   separate connection (Section 6 of [I-D.ietf-happy-happyeyeballs-v3]).
+6.2.1.  Scheduling the Next Path
 
-   The default Path Attempt Delay is 50 milliseconds (Appendix A).  A
-   client MAY use another value, for example one that it derives from
-   historical round-trip time data (Section 6 of
-   [I-D.ietf-happy-happyeyeballs-v3]).  A client MUST NOT use a Path
-   Attempt Delay below 10 milliseconds, the lower bound of Section 6 of
-   [I-D.ietf-happy-happyeyeballs-v3] for the time between two attempts,
-   and SHOULD NOT use one above the Connection Attempt Delay, because it
-   would then attempt the next endpoint before the next candidate path.
-   The lower bound also applies between any attempt on a candidate path
-   and an attempt to another endpoint: when two attempts fall due less
-   than 10 milliseconds apart, the client delays the later one.
+   The client starts with the first candidate path.  While no path
+   attempt has succeeded and candidates remain, the next path attempt is
+   due one Path Attempt Delay after the most recent path attempt to the
+   endpoint started.  If the most recent path attempt fails without a
+   reply, for example because of a local error or because its path
+   expired, the next one is due at once, subject to Section 6.2.3.  A
+   failure reported in a reply, such as a TCP reset, a QUIC
+   CONNECTION_CLOSE frame, or a TLS alert, does not make the next path
+   attempt due earlier, because another path reaches the same server.
+   The failure of an earlier path attempt does not change the schedule.
+   Progress on a path attempt extends the Next Connection Attempt Timer
+   as Section 6.1 of [I-D.ietf-happy-happyeyeballs-v3] describes, but
+   not the Path Attempt Delay.
 
-   Apart from this bound, the attempts on further candidate paths do not
-   change the time at which the client attempts other endpoints.  The
-   client sets the Next Connection Attempt Timer when it starts the
-   first attempt to a SCION endpoint, and not when it starts the further
-   ones.  For the Connection Attempt Delay Multiplier, the attempts to
-   one SCION endpoint count as one attempt.
+6.2.2.  Computing the Path Attempt Delay
+
+   The Path Attempt Delay that follows a path attempt is derived from a
+   measured round-trip time (RTT), such as a smoothed RTT, of a previous
+   connection to the same ISD-AS, preferably one over the path of that
+   path attempt.  With such an RTT, the client SHOULD use the larger of
+   1.5 times the RTT and the RTT plus 10 milliseconds.  Without one, the
+   Path Attempt Delay is 50 milliseconds by default.
+
+   The client MUST NOT use a Path Attempt Delay above the Connection
+   Attempt Delay that applies to this endpoint (Section 6 of
+   [I-D.ietf-happy-happyeyeballs-v3]).
+
+6.2.3.  Coordinating Path and Endpoint Timers
+
+   For the timing of attempts to other endpoints, the path attempts to
+   one SCION endpoint count as one connection attempt, which starts with
+   the first of them:
+
+   *  If another endpoint follows, the client sets the Next Connection
+      Attempt Timer when it starts the first path attempt.  Further path
+      attempts neither restart this timer nor apply the Connection
+      Attempt Delay Multiplier again.
+
+   *  The connection attempt fails when no path attempt is in progress
+      and no candidate path is left.  Section 6 of
+      [I-D.ietf-happy-happyeyeballs-v3] applies to this failure, not to
+      the failure of a single path attempt.
+
+   The minimum spacing of HEv3 applies to every attempt, including path
+   attempts to one endpoint.  The client MUST NOT start a path attempt
+   or a connection attempt within 10 milliseconds of the start of
+   another one that is still in progress (Section 6 of
+   [I-D.ietf-happy-happyeyeballs-v3]).
+
+   The client starts due attempts in order of their due times.  When a
+   path attempt and the next endpoint are due together, the path attempt
+   starts first.  For example, with a Path Attempt Count of 10, a Path
+   Attempt Delay of 50 milliseconds, a Connection Attempt Delay of 250
+   milliseconds, and paths that do not respond, the sixth path attempt
+   and the next endpoint are both due at 250 milliseconds.  The sixth
+   path attempt starts at 250 milliseconds and the next endpoint at 260
+   milliseconds.
 
 6.3.  Transport Requirements
 
-   Attempts to one SCION endpoint share the client's SCION address and
-   the destination SCION address and port.  A client whose transport
-   identifies connections by addresses and ports MUST use a different
-   local port for each concurrent attempt to the same destination SCION
-   address and port.  TCP identifies connections in this way, and so
-   does QUIC for a client that uses zero-length connection IDs (Sections
-   5.1 and 5.2.1 of [RFC9000]).
-
-   The server chooses the paths of its replies, which need not be the
-   reverse (Section 2.4.4 of [I-D.dekater-scion-dataplane]) of the path
-   of the attempt.  The client MUST accept replies from the SCION
-   address of the endpoint on any path.  It MUST present the same server
-   address to the transport regardless of the path a reply arrives on
-   (Section 9 of [RFC9000]).  A reply does not show that the reverse of
-   its path carries the client's packets.  The client therefore MUST
-   continue to send on the path of the attempt until the attempt
-   succeeds, fails, or is cancelled.
+   The server can choose a different return path (Section 2.4.4 of
+   [I-D.dekater-scion-dataplane]).  The client MUST accept otherwise
+   valid replies from the endpoint's SCION address on any path.  It MUST
+   present the same server address to the transport regardless of the
+   return path (Section 9 of [RFC9000]).
 
 6.4.  SCMP Error Messages
 
-   A client SHOULD NOT end an attempt because of a SCION Control Message
-   Protocol (SCMP) error message (Section 6 of
-   [I-D.dekater-scion-controlplane]).  Section 8.3.4 of
-   [I-D.dekater-scion-controlplane] specifies no authentication for
-   these messages and advises endpoints to treat them as weak hints.  An
-   AS on the path of an attempt could otherwise end that attempt with a
-   forged message.  A client whose attempts share a local port needs to
-   ensure that such a message does not close the socket that they share.
+   When a client receives a SCION Control Message Protocol (SCMP) error
+   message that reports a fault on the path of the most recent path
+   attempt, namely Packet Too Big, External Interface Down, or Internal
+   Connectivity Down (Section 6.5 of [I-D.dekater-scion-controlplane]),
+   it MAY start the next path attempt as soon as Section 6.2.3 allows.
+   The client SHOULD NOT end a path attempt because of an SCMP error
+   message, and the message is not a failure of the path attempt.
 
 6.5.  Applications That Require SCION
 
    An application can require that its connection use SCION.  The client
    then attempts no IP endpoints and waits for path lookups up to the
-   limit of Section 3.3.
+   limit of Section 3.3, even after the Resolution Delay has expired.
 
 6.6.  After Establishment
 
-   The procedure of this document ends when a connection is established.
-   Its result is one connection on one path.  Finding further paths,
-   moving to another path, and using several paths at once belong to the
-   transport.  For QUIC, the multipath extension [RFC10069] provides the
-   means to use several paths in one connection.  It does not cover the
-   discovery of addresses and leaves the decision to set up or tear down
-   paths to the application.  Its use over SCION is not specified here.
+   The procedure of this document ends with one connection on one path.
+   The Path Attempt Count limits the attempts, not the paths that the
+   connection uses afterwards.  Finding further paths, keeping them in
+   reserve, moving to another path, and using several paths at once are
+   left to the transport, for example multipath QUIC [RFC10069].  This
+   document does not specify that extension over SCION.
 
 7.  Summary of Configurable Values
 
    In addition to the values of Section 10 of
    [I-D.ietf-happy-happyeyeballs-v3], this document defines the
-   following values and their defaults.  As that section allows, a
-   client MAY use other values, within the limits stated in the sections
-   referenced.
+   following values.  As that section allows, a client can use other
+   values within the limits stated in the sections referenced.
 
-   *  Path Attempt Count (Section 6.1): 2.
+   *  Path Attempt Count (Section 6.1): no default; SHOULD NOT exceed
+      10.
 
-   *  Path Attempt Delay (Section 6.2): 50 milliseconds.
+   *  Path Attempt Delay (Section 6.2.2): derived from a measured round-
+      trip time, or 50 milliseconds without one; at most the Connection
+      Attempt Delay.
+
+   *  Path expiry margin (Section 6.1): 5 minutes.
 
    *  Address family order (Section 4): SCION first.
 
-   *  Limit on the time of a path lookup (Section 3.3): 2 seconds.
+   *  Time limit for a path lookup (Section 3.3): 2 seconds.
 
 8.  Experiment Goals
 
-   This document is Experimental because attempting SCION addresses on
-   several paths within HEv3 has not been deployed.  A participating
-   client that orders SCION first can delay its first attempt to an IP
-   endpoint by up to the Resolution Delay, and by one Connection Attempt
-   Delay for each SCION endpoint ordered before that IP endpoint.  A
-   client that orders SCION last does not delay its first attempt to an
-   IP endpoint.
+   The experiment asks whether further paths improve connection
+   establishment enough to justify the extra handshakes and any delay to
+   IP fallback.  The proposed values have not been evaluated with
+   production clients.  The experiment runs in clients that enable this
+   procedure and needs no change to servers or networks.  It uses QUIC.
 
-   The experiment is to answer the following questions from clients in
-   use on a production SCION network:
+   The experiment compares Path Attempt Counts of 1, 2, and 10 with
+   SCION first and with SCION last.  For each configuration, it reports
+   the fraction of requests that succeed over SCION, succeed over IP, or
+   fail, the time to success, and the round-trip time of the established
+   connection.  It examines the following questions.
 
-   *  How often does the attempt on the first candidate path fail while
-      an attempt on a further candidate path succeeds?  If this is rare,
-      a Path Attempt Count of 1 is the better default.
+   *  *Reachability.* How often does a later path succeed after the
+      first path fails?  After attempts on two paths that share no
+      transit AS have failed, how often does a further path succeed?
+      Attempts canceled while still pending have an unknown outcome and
+      are counted separately.
 
-   *  How many attempts does a client start for each connection that it
-      establishes over SCION?  Each attempt after the first costs the
-      client and the server a handshake (Section 9.3).  If clients often
-      start a second attempt although the first one succeeds, the
-      default Path Attempt Delay is too short.
+   *  *Handshake cost.* How many attempts start per successful SCION
+      connection, with and without a known round-trip time?  How often
+      does the first path win after another attempt has started?  How do
+      these rates differ between the derived delay and the
+      50-millisecond default?
 
-   *  What does ordering SCION first cost the connections that are
-      established over IP, and how often do path lookups complete within
-      the Resolution Delay?
+   *  *Round-trip time estimates.* How well do declared latencies
+      predict the measured round-trip time?
 
-   *  How much do the candidate paths overlap, and do they fail
-      together?
+   *  *IP fallback.* For connections established over IP, how long does
+      the client take to start the first IP attempt, and to succeed?
+      How often do cached and uncached lookups finish within the
+      Resolution Delay?
 
-   The authors will report results, and any change to the defaults, in a
-   revision of this document.
+   *  *Shared failures.* How often do paths fail together at each level
+      of AS and link overlap?
 
-8.1.  Results So Far
+   The questions on reachability and shared failures concern paths, not
+   clients.  Periodic probes of all paths from several ASes over several
+   weeks can answer them.  The questions on handshake cost and IP
+   fallback need deployed clients but do not depend on failures.
+   Failures injected in a testbed check the mechanism, not how often
+   paths fail.
 
-   No client in use has been measured yet.  The following observations
-   come from path lookups and round-trip time probes from one AS of the
-   SCIERA network [SCIERA] to the 78 ASes reachable from it, in November
-   2026, and from the prototype of Appendix B in a testbed of 12 SCION
-   ASes.
-
-   *  A second path was faster than the first by more than 10
-      milliseconds in fewer than 1% of selections in production.
-      Attempts on several paths therefore do not find a faster path;
-      they protect against a path that does not work.
-
-   *  In two passes of probes about 70 minutes apart, every one of the
-      19,786 paths answered.  How often a path fails over longer periods
-      of use is not known.
-
-   *  Paths that share no inter-AS link were rare in production: such a
-      second path existed for 2 of the 78 ASes.  When the second path
-      was selected by shared inter-AS links alone, it traversed on
-      average 94% of the pairs of adjacent ASes of the first.  With the
-      selection of Section 6.1, it traversed 72% of them.
-
-   *  In production, the round-trip time on the first path selected had
-      a median of 39 milliseconds and a maximum of 155 milliseconds.
-      The round-trip time plus 5 milliseconds was at most 50
-      milliseconds for 68 of the 78 ASes.  Twice the round-trip time
-      plus 5 milliseconds was at most 50 milliseconds for 2 of them and
-      at most 100 milliseconds for 74.  Handshake times were not
-      measured in production.  In the testbed, where a handshake took 28
-      milliseconds, a client with a Path Attempt Delay of 10
-      milliseconds made two handshakes for every connection, and a
-      client with a delay of 35 milliseconds or more made one.
-
-   *  A path lookup answered from a cache took a median of 2
-      milliseconds in production and 5 milliseconds in the testbed.  A
-      lookup for which the client forced the path service to fetch the
-      paths again took a median of 35 milliseconds in the testbed.  In
-      production, it took between 8 and 19 milliseconds for 7 of 14 ASes
-      measured, 377 milliseconds for one, and 9 seconds for 6.
-
-   *  In the testbed, where SCION and IP have the same latency, the
-      median connection establishment time with cached paths was 7
-      milliseconds longer with SCION first than with IP first.
+   If further paths rarely restore connectivity, a count of 1 may
+   suffice.  If a further path often succeeds after two paths that share
+   no transit AS have failed, a count above 2 is useful.  If the first
+   path often wins after a second attempt has started, a longer delay is
+   worth testing.  If declared latencies predict the round-trip time
+   well, a revision can use them when no round-trip time is known.  The
+   authors will report results and any recommended values in a revision.
 
 9.  Security Considerations
 
    The security considerations of [I-D.ietf-happy-happyeyeballs-v3] and
-   [I-D.john-scion-svcb] apply.  A client that orders SCION first
-   attempts a SCION address in its own AS before any IP address, so the
-   policy on internal targets of Section 5.2 of [I-D.john-scion-svcb]
-   matters for it in particular.
+   [I-D.john-scion-svcb] apply.  A client that orders SCION first can
+   attempt a SCION address in its own AS before any IP address
+   (Section 3.3), so the policy on internal targets in Section 5.2 of
+   [I-D.john-scion-svcb] is especially relevant to it.
 
    This document relies on SCION path authorization (Section 7.1 of
    [I-D.dekater-scion-dataplane]), which ensures that packets follow
@@ -547,92 +545,100 @@ Table of Contents
 
 9.1.  Attempts over Several Paths
 
-   Each attempt exposes the client's first flight to the ASes on its
-   path.  QUIC Initial packets are protected with keys that anyone who
-   sees the client's first Initial packet can derive (Section 5.2 of
-   [RFC9001]).  Each of these ASes can therefore read the TLS
-   ClientHello, including the server name unless Encrypted Client Hello
-   [RFC9849] is used.  The client starts an attempt on a further
-   candidate path whenever the earlier attempt is late, so an AS on the
-   earlier path can extend this exposure to a further path by delaying
-   packets.
-
-   An AS on the path of an attempt, or on a path that the server chooses
-   for its replies, can make that attempt fail by dropping its packets.
-   An AS on the path of an attempt can also race forged Initial packets
+   An AS on the path of a path attempt, or on a path that the server
+   chooses for its replies, can make that path attempt fail by dropping
+   its packets.  It can also race forged Initial packets
    (Section 21.1.1.3 of [RFC9000]) or forge SCMP error messages
-   (Section 6.4).  None of these actions can make an attempt succeed if
-   success requires a completed QUIC or TLS handshake (Section 6.1 of
-   [I-D.ietf-happy-happyeyeballs-v3]), because that handshake
-   authenticates the server.  By making the other attempts fail, an AS
-   can make the client use a path that the AS is on.
+   (Section 6.4).  None of these actions can make a path attempt succeed
+   with a party other than the server, because the client authenticates
+   the server as it does over IP (Section 3.3 of [I-D.john-scion-svcb]).
+   By making the other path attempts fail, an AS can make the client use
+   a path through that AS.  If the client sets aside paths on which
+   attempts failed recently (Section 6.1), the effect carries over to
+   later connections.
 
-   An AS on the path of an attempt can replace the remaining path in the
-   header of the attempt's packets with other authorized segments, and
-   restore it on replies (Section 7.2.1 of
-   [I-D.dekater-scion-dataplane]).  The success of an attempt therefore
-   shows that the server was reached, not that the packets followed the
-   candidate path.
+   An AS on the path of a path attempt can replace the remaining path in
+   the header of its packets with other authorized segments, and restore
+   the original path on replies (Section 7.2.1 of
+   [I-D.dekater-scion-dataplane]).  The success of a path attempt
+   therefore shows that the server was reached, not that the packets
+   followed the candidate path.
 
 9.2.  Path Selection
 
-   The hops and inter-AS links that the default selection counts are
-   declared by the ASes on the path.  ASes can announce many parallel
-   links or fake peering links (Section 8.3.4 of
-   [I-D.dekater-scion-controlplane]) so that their paths appear short or
-   disjoint from others and are selected.  Paths that differ only in the
-   links between the same two ASes can fail together, which is why the
-   default selection counts transit ASes and pairs of adjacent ASes
-   before links.
+   The inter-AS links that the default selection counts are declared by
+   the ASes on the path.  ASes can announce many parallel links or fake
+   peering links (Section 8.3.4 of [I-D.dekater-scion-controlplane]) so
+   that their paths appear short or disjoint from others and are
+   selected.  Because the default selection counts transit ASes and
+   pairs of adjacent ASes before links, parallel links between the same
+   two ASes do not make paths appear disjoint.
 
 9.3.  Load
 
    Each attempt costs the client and the server a handshake: a key
-   exchange, connection state, and the first flights of both.  A Path
-   Attempt Delay shorter than the time in which the first attempt
-   succeeds makes every connection over SCION cost more than one
-   handshake, up to one for each candidate path (Appendix A).  An
+   exchange, connection state, and the first flights of both.  An
    attempt that the client cancels can hold server state until the
-   server abandons the handshake.  A server that limits the concurrent
-   handshakes of one client address can see one handshake for each
-   candidate path from one client.
+   server abandons the handshake.  All attempts to one SCION endpoint
+   come from one client address, so a server that limits the concurrent
+   handshakes of one client address counts each of them and can refuse
+   later ones.
 
-   Attempts to one SCION endpoint share the client's and the server's
-   hosts and can share links within both ASes.  When packets are lost
-   there, more attempts add load and are no more likely to succeed.
-   This is why the Path Attempt Count is limited to 3.
+   The Path Attempt Count bounds the handshakes that a client races
+   during connection setup.  A client whose first path works makes one
+   handshake if the handshake completes within the Path Attempt Delay.
+   Further handshakes come from paths that fail and from handshakes that
+   take longer than the Path Attempt Delay: handshakes over TCP with
+   TLS, QUIC handshakes that need a second round trip or a Retry
+   (Sections 8.1 and 8.1.2 of [RFC9000]), and handshakes to distant
+   destinations for which the client knows no round-trip time.  When
+   attempts on paths that share no transit AS fail, the fault may be at
+   the client's or the server's uplink, and further attempts are likely
+   to fail as well.  The limit of 10 lets a client recover when several
+   paths are broken and bounds the cost to the server.  It applies to
+   each SCION endpoint, so a service with several endpoints can receive
+   more attempts during one HEv3 procedure.
 
 9.4.  Downgrade
 
    An attacker that blocks SCION packets or path lookups, or that makes
    the attempts on all paths fail, can make the client connect over IP
    and lose the choice of path that SCION provides.  The client's own
-   control service can do the same by withholding paths, or by delaying
+   Control Service can do the same by withholding paths, or by delaying
    its answer beyond the Resolution Delay (Section 5).  Applications
    that require SCION exclude IP endpoints (Section 6.5).
 
 10.  Privacy Considerations
 
-   Path lookups disclose the destination ISD-AS to the client's control
-   service.  For uncached paths, core ASes of the destination ISD learn
-   the destination AS and the client's AS, and core ASes of the client's
-   ISD learn the client's AS and the destination ISD (Section 6 of
+   Path lookups disclose the destination AS to the Control Service of
+   the client's AS and, for uncached paths, to core ASes (Section 6 of
    [I-D.john-scion-svcb]).  Because a client looks up paths when it
-   creates a SCION endpoint (Section 3.3), it also discloses the
-   destination for endpoints that it does not attempt and for services
-   that it then reaches over IP.
+   creates a SCION endpoint (Section 3.3), it discloses the destination
+   AS for endpoints that it does not attempt and for services that it
+   then reaches over IP.
 
-   Each attempt exposes the client's SCION address and the ClientHello
-   to the ASes on its path (Section 9.1).  A Path Attempt Count of 1
-   limits this exposure to one path for each SCION endpoint.  Attempts
-   to one SCION endpoint carry the same two SCION addresses, so an
-   observer on the paths of more than one of these attempts can link the
-   attempts.
+   Each path attempt exposes the client's SCION address and first flight
+   to the ASes on its path.  Anyone who sees a client's first QUIC
+   Initial packet can derive the keys that protect it (Section 5.2 of
+   [RFC9001]), so these ASes can read the TLS ClientHello, including the
+   server name unless Encrypted Client Hello [RFC9849] is used.  Because
+   the selection prefers paths through different ASes, each further path
+   attempt can expose the connection to ASes that would not otherwise
+   see it, and an AS that delays a path attempt can cause such a further
+   attempt.  A Path Attempt Count of 1 limits this exposure to one path
+   for each SCION endpoint.  Path attempts to one SCION endpoint carry
+   the same two SCION addresses, so an observer on the paths of more
+   than one of them can link them.
 
-   Historical data about paths that the client keeps is partitioned as
-   Sections 5.3 and 9 of [I-D.ietf-happy-happyeyeballs-v3] specify.  A
-   path cache shared with other applications, such as that of a local
-   path service, is outside the client's control.
+   Path history, including round-trip times and recent failures, is
+   historical data in the sense of Section 5.3 of
+   [I-D.ietf-happy-happyeyeballs-v3].  The client MUST partition it as
+   Sections 5.3 and 9 of [I-D.ietf-happy-happyeyeballs-v3] require, and
+   clients with different path history eventually converge toward the
+   same behavior, as Section 5.3 requires.  A path cache shared with
+   other applications, such as that of a local path service, is outside
+   the client's control.  Whether such a cache answers a lookup can
+   reveal destinations that other applications contacted.
 
 11.  IANA Considerations
 
@@ -660,9 +666,9 @@ Table of Contents
               Pauly, T., Schinazi, D., Jaju, N., and K. Ishibashi,
               "Happy Eyeballs Version 3: Better Connectivity Using
               Concurrency", Work in Progress, Internet-Draft, draft-
-              ietf-happy-happyeyeballs-v3-05, 2 November 2026,
+              ietf-happy-happyeyeballs-v3-06, 26 November 2026,
               <https://datatracker.ietf.org/doc/html/draft-ietf-happy-
-              happyeyeballs-v3-05>.
+              happyeyeballs-v3-06>.
 
    [I-D.john-scion-svcb]
               John, T., van Bommel, J., Zäschke, T., Schulz, L., and N.
@@ -721,99 +727,95 @@ Table of Contents
               DOI 10.17487/RFC10069, November 2026,
               <https://www.rfc-editor.org/rfc/rfc10069>.
 
-   [SCIERA]   SCIERA, "SCION Education, Research and Academic
-              Infrastructure (SCIERA)", 2026,
-              <https://sciera.readthedocs.io/en/latest/>.
-
    [SCION-HEV3]
               netsys-lab, "scion-hev3: Go client library for SCION and
-              IP endpoints, commit d461073", November 2026,
-              <https://github.com/netsys-lab/scion-hev3/tree/
-              d46107329e06afba4fcd76a99b1cfef3810c8c73>.
+              IP endpoints, commit 42ce221", December 2026,
+              <https://github.com/netsys-lab/scion-hev3/
+              tree/42ce22174cd262c92d91082d06c531890342c382>.
 
-   [SCION-V0.15.1]
+   [SCION-V0.15.2]
               SCION Association, "SCION reference implementation,
-              release v0.15.1", August 2026,
+              release v0.15.2", November 2026,
               <https://github.com/scionproto/scion/releases/tag/
-              v0.15.1>.
+              v0.15.2>.
 
 Appendix A.  Design Rationale
 
-   Separate connections:  Each attempt on a path is an ordinary
-      connection, so the rules of HEv3 for success and cancellation
-      apply as they are, and neither the transport nor the server needs
-      to change.  The cost is a handshake and server state for each
-      attempt after the first.  Racing paths within one QUIC connection,
-      by copying its datagrams to further paths below the transport,
-      would avoid that cost.  That approach is contrary to Section 6 of
-      [I-D.ietf-happy-happyeyeballs-v3], hides the copies from
-      congestion control and round-trip time estimation, and lets the
-      server's choice of reply path decide which path completes the
-      handshake.
+A.1.  Separate Connections
 
-   Paths that differ:  The first path has the fewest AS hops because
-      each AS and each inter-AS link adds delay.  A second attempt adds
-      little if its path shares most links with the first.  The overlap
-      is counted from the widest scope of failure to the narrowest.  The
-      failure of a transit AS affects every path through it.  Parallel
-      links between the same pair of adjacent ASes can fail together
-      (Section 9.2).  An inter-AS link is the narrowest scope.
-      Section 2.3.3 of [I-D.dekater-scion-controlplane] makes a similar
-      distinction, between AS-disjoint and link-disjoint paths, for the
-      selection of path segments.  The selection ranks partial overlap
-      because disjoint paths were rare in production, where selection by
-      links alone mostly chose parallel links (Section 8.1).  The
-      default Path Attempt Count of 2 gives the client one alternative
-      at the cost of at most one further handshake.  No path failed in
-      the measurements so far (Section 8.1), so whether that alternative
-      is worth its cost is the first question of the experiment
-      (Section 8).
+   Each attempt on a path is an ordinary connection, so the rules of
+   HEv3 for success and cancellation apply unchanged, and neither the
+   transport nor the server needs to change.  The cost is a handshake
+   and server state for each attempt after the first.  Racing paths
+   within one QUIC connection, by copying its datagrams to further paths
+   below the transport, would avoid that cost.  That approach does not
+   fit Section 6 of [I-D.ietf-happy-happyeyeballs-v3], under which each
+   attempt is an independent connection.  It also hides the copies from
+   congestion control and round-trip time estimation, and lets the
+   server's choice of reply path decide which path completes the
+   handshake.
 
-   A further path after 50 milliseconds:  An attempt on a working path
-      succeeds after one or two round-trip times: a QUIC handshake takes
-      a second round trip when the server's first flight, with its
-      certificate chain, exceeds what a server sends before it has
-      validated the client's address (Section 8.1 of [RFC9000]).  A
-      client that waits longer than that before it starts an attempt on
-      a further path makes one handshake when the first path works.
-      When the first path does not work, the connection is established
-      later by the Path Attempt Delay.  Starting the attempts 10
-      milliseconds apart cost a second handshake for every connection in
-      the testbed, and the selected paths differed too little in round-
-      trip time for this to find a faster one (Section 8.1).  The
-      default is a fixed value because a fixed value needs no data about
-      the destination, and 50 milliseconds exceeded one round-trip time
-      to most ASes in production, but two round-trip times to few
-      (Section 8.1).  When the handshake takes longer than the delay,
-      the client starts the second attempt even when the first path
-      works; the Path Attempt Count bounds that cost, and a client can
-      avoid it with a delay that it derives from round-trip time data.
-      Section 6 of [I-D.ietf-happy-happyeyeballs-v3] permits a delay
-      below the Minimum Connection Attempt Delay, down to 10
-      milliseconds.  That minimum guards against congestion collapse
-      under high packet loss; here the Path Attempt Count, at most 3,
-      bounds the attempts started together.
+A.2.  Path Overlap
 
-   Path lookups within the Resolution Delay:  A lookup answered from the
-      cache of a local path service took a few milliseconds, and other
-      lookups took between 8 milliseconds and 9 seconds (Section 8.1).
-      Waiting up to the Resolution Delay, 25 milliseconds by default,
-      adds no parameter and covers most cached lookups when the SVCB or
-      HTTPS answer arrives no later than the first IP answer.  When
-      paths are not cached, the first connection can go over IP and
-      later ones over SCION.
+   The first path is a shortest path because each AS and each inter-AS
+   link adds delay.  A further attempt adds little if its path shares
+   most links with the earlier ones.  Overlap is counted from the widest
+   scope of failure to the narrowest: the failure of a transit AS
+   affects every path through it, parallel links between the same pair
+   of adjacent ASes can fail together, and an inter-AS link is the
+   narrowest scope.  Section 2.3.3 of [I-D.dekater-scion-controlplane]
+   makes a similar distinction, between AS-disjoint and link-disjoint
+   paths, for the selection of path segments during beaconing.  Partial
+   overlap is ranked because fully disjoint paths may not exist.
+
+A.3.  Path Attempt Delay
+
+   An attempt on a working path succeeds after one or two round-trip
+   times for QUIC, and after two for TCP with TLS 1.3.  A QUIC handshake
+   takes a second round trip when the server's first flight, with its
+   certificate chain, exceeds what a server sends before it has
+   validated the client's address (Section 8.1 of [RFC9000]).  A delay
+   of 1.5 round-trip times lets a one-round-trip handshake complete.
+   When the first path does not work, the next attempt starts soon after
+   a reply would have arrived.  The added 10 milliseconds cover
+   variation in short round-trip times.  A handshake that needs a second
+   round trip causes a second attempt even on a working path.
+
+   Paths to one AS often have similar round-trip times, so a round-trip
+   time measured over another path to the AS is a usable estimate.
+   Latencies that ASes declare for their paths (Section 2.2.3 of
+   [I-D.dekater-scion-controlplane]) are not used, because they are
+   optional and configured rather than measured.
+
+   The default of 50 milliseconds is below the Minimum Connection
+   Attempt Delay of HEv3, which guards against congestion collapse under
+   high packet loss.  Section 6 of [I-D.ietf-happy-happyeyeballs-v3]
+   permits a lower base delay.  Attempts on different paths share links
+   only where the paths overlap, although they always share the client's
+   and the server's access links.  HEv3 pairs a short base delay with a
+   multiplier to keep the attempt rate low.  This document keeps the
+   delay constant and bounds the attempts with the Path Attempt Count.
+
+A.4.  Waiting for Path Lookups
+
+   A lookup answered from the cache of a local path service takes a few
+   milliseconds, and one that misses the cache can take seconds.
+   Waiting up to the Resolution Delay, 25 milliseconds by default, adds
+   no parameter and covers most cached lookups when the SVCB or HTTPS
+   answer arrives no later than the first IP answer.  When paths are not
+   cached, the first connection can go over IP and later ones over
+   SCION.
 
 Appendix B.  Implementation Status
 
-   (RFC Editor: please remove this section before publication.)
+   (RFC Editor: Please remove this section before publication.)
 
    This section records the status of known implementations as of
-   November 2026, following [RFC7942].
+   December 2026, following [RFC7942].
 
-   scion-hev3 [SCION-HEV3]:  A research prototype in Go on release
-      v0.15.1 of the SCION reference implementation [SCION-V0.15.1].  It
-      implements this document for QUIC over SCION.  Contact: Tony John.
-      Last updated: November 2026.
+   scion-hev3 [SCION-HEV3]:  A Go research prototype that races QUIC
+      connections over SCION paths, using release v0.15.2 of the SCION
+      reference implementation [SCION-V0.15.2].  Contact: Tony John.
 
 Authors' Addresses
 
